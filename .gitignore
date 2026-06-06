@@ -1,0 +1,12 @@
+build/
+build-debug/
+out/
+.vs/
+*.user
+*.suo
+*.log
+*.obj
+*.pdb
+*.ilk
+*.exe
+*.lib
