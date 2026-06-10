@@ -28,6 +28,7 @@ constexpr int kMaxRecentFiles = 8;
 constexpr int kMaxHighlightedChars = 350000;
 constexpr LONG kEditorFontTwips = 210;
 constexpr LONG kEditorLineSpacingTwips = 300;
+constexpr int kGutterBaselineOffset = 2;
 constexpr UINT kFindMessage = WM_APP + 10;
 constexpr UINT kSyntaxTimer = 2;
 constexpr UINT kRecentBase = 2000;
@@ -1906,7 +1907,9 @@ void App::PaintGutter(HWND gutter, HDC dc) {
 
     TEXTMETRICW tm{};
     GetTextMetricsW(dc, &tm);
-    const int lineHeight = std::max<LONG>(1, tm.tmHeight + tm.tmExternalLeading);
+    const int lineHeight = std::max<int>(
+        tm.tmHeight,
+        MulDiv(kEditorLineSpacingTwips, GetDeviceCaps(dc, LOGPIXELSY), 1440));
 
     POINT topPoint{2, 0};
     const LRESULT firstChar = SendMessageW(edit, EM_CHARFROMPOS, 0, reinterpret_cast<LPARAM>(&topPoint));
@@ -1928,7 +1931,8 @@ void App::PaintGutter(HWND gutter, HDC dc) {
         std::wstring number = std::to_wstring(logicalLine + 1);
         SIZE numberSize{};
         GetTextExtentPoint32W(dc, number.c_str(), static_cast<int>(number.size()), &numberSize);
-        TextOutW(dc, std::max<LONG>(0, rc.right - 8 - numberSize.cx), pos.y, number.c_str(), static_cast<int>(number.size()));
+        const int y = pos.y + std::max<int>(0, (lineHeight - tm.tmHeight) / 2) + kGutterBaselineOffset;
+        TextOutW(dc, std::max<LONG>(0, rc.right - 8 - numberSize.cx), y, number.c_str(), static_cast<int>(number.size()));
     }
 }
 
