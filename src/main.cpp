@@ -3,6 +3,7 @@
 #include <commdlg.h>
 #include <richedit.h>
 #include <shellapi.h>
+#include <windowsx.h>
 
 #include <algorithm>
 #include <array>
@@ -20,7 +21,19 @@ namespace {
 
 constexpr int kTabHeight = 34;
 constexpr int kStatusHeight = 24;
+constexpr int kGutterWidth = 56;
+constexpr int kTabCloseSize = 16;
+constexpr int kTabWidth = 168;
+constexpr int kMaxRecentFiles = 8;
+constexpr int kMaxHighlightedChars = 350000;
+constexpr LONG kEditorFontTwips = 210;
+constexpr LONG kEditorLineSpacingTwips = 300;
 constexpr UINT kFindMessage = WM_APP + 10;
+constexpr UINT kSyntaxTimer = 2;
+constexpr UINT kRecentBase = 2000;
+constexpr UINT kEncodingReopenBase = 2100;
+constexpr UINT kEncodingConvertBase = 2200;
+constexpr UINT kLineEndingBase = 2300;
 
 void FatalWin32(std::wstring_view step) {
     const DWORD error = GetLastError();
@@ -58,7 +71,14 @@ enum Command : UINT {
     ID_EDIT_SELECT_ALL,
     ID_EDIT_FIND,
     ID_EDIT_REPLACE,
+    ID_FILE_CLOSE_OTHER,
+    ID_FILE_CLOSE_RIGHT,
+    ID_FILE_CLOSE_ALL,
+    ID_VIEW_WORD_WRAP,
+    ID_VIEW_TOGGLE_THEME,
     ID_VIEW_TOGGLE_LANGUAGE,
+    ID_TAB_PREV,
+    ID_TAB_NEXT,
 };
 
 enum class Language {
@@ -75,8 +95,33 @@ enum class UiLanguage {
     En,
 };
 
+enum class TextEncoding {
+    Utf8,
+    Utf8Bom,
+    Utf16Le,
+    Utf16Be,
+    Gbk,
+    Ansi,
+};
+
+enum class LineEnding {
+    Crlf,
+    Lf,
+};
+
+constexpr std::array<TextEncoding, 6> kTextEncodings = {
+    TextEncoding::Utf8,
+    TextEncoding::Utf8Bom,
+    TextEncoding::Utf16Le,
+    TextEncoding::Utf16Be,
+    TextEncoding::Gbk,
+    TextEncoding::Ansi,
+};
+
 struct Theme {
     COLORREF background = RGB(40, 44, 52);
+    COLORREF chrome = RGB(33, 37, 43);
+    COLORREF border = RGB(28, 31, 36);
     COLORREF foreground = RGB(171, 178, 191);
     COLORREF selection = RGB(62, 68, 81);
     COLORREF currentLine = RGB(44, 49, 58);
@@ -100,11 +145,210 @@ struct TextSpan {
 
 struct Document {
     HWND edit = nullptr;
+    HWND gutter = nullptr;
     std::wstring path;
     std::wstring title = L"Untitled";
     Language language = Language::Plain;
+    TextEncoding encoding = TextEncoding::Utf8;
+    LineEnding lineEnding = LineEnding::Crlf;
     bool modified = false;
+    bool pendingSyntax = false;
+    bool syntaxLimited = false;
 };
+
+std::wstring LineEndingName(LineEnding lineEnding) {
+    return lineEnding == LineEnding::Lf ? L"LF" : L"CRLF";
+}
+
+LineEnding DetectLineEnding(std::wstring_view text) {
+    int crlf = 0;
+    int lf = 0;
+    for (size_t i = 0; i < text.size(); ++i) {
+        if (text[i] == L'\n') {
+            if (i > 0 && text[i - 1] == L'\r') {
+                ++crlf;
+            } else {
+                ++lf;
+            }
+        }
+    }
+    return lf > crlf ? LineEnding::Lf : LineEnding::Crlf;
+}
+
+std::wstring NormalizeLineEndings(std::wstring_view text, LineEnding target) {
+    std::wstring lfText;
+    lfText.reserve(text.size());
+    for (size_t i = 0; i < text.size(); ++i) {
+        if (text[i] == L'\r') {
+            if (i + 1 < text.size() && text[i + 1] == L'\n') {
+                lfText.push_back(L'\n');
+                ++i;
+            } else {
+                lfText.push_back(L'\n');
+            }
+        } else {
+            lfText.push_back(text[i]);
+        }
+    }
+    if (target == LineEnding::Lf) {
+        return lfText;
+    }
+    std::wstring crlfText;
+    crlfText.reserve(lfText.size() + 16);
+    for (wchar_t ch : lfText) {
+        if (ch == L'\n') {
+            crlfText += L"\r\n";
+        } else {
+            crlfText.push_back(ch);
+        }
+    }
+    return crlfText;
+}
+
+std::wstring EncodingName(TextEncoding encoding) {
+    switch (encoding) {
+    case TextEncoding::Utf8Bom:
+        return L"UTF-8 BOM";
+    case TextEncoding::Utf16Le:
+        return L"UTF-16 LE";
+    case TextEncoding::Utf16Be:
+        return L"UTF-16 BE";
+    case TextEncoding::Gbk:
+        return L"GBK";
+    case TextEncoding::Ansi:
+        return L"ANSI";
+    default:
+        return L"UTF-8";
+    }
+}
+
+std::optional<std::wstring> DecodeCodePage(std::string_view bytes, UINT codePage, DWORD flags) {
+    if (bytes.empty()) {
+        return std::wstring{};
+    }
+    int needed = MultiByteToWideChar(codePage, flags, bytes.data(), static_cast<int>(bytes.size()), nullptr, 0);
+    if (needed <= 0) {
+        return std::nullopt;
+    }
+    std::wstring result(static_cast<size_t>(needed), L'\0');
+    if (MultiByteToWideChar(codePage, flags, bytes.data(), static_cast<int>(bytes.size()), result.data(), needed) <= 0) {
+        return std::nullopt;
+    }
+    return result;
+}
+
+std::optional<std::wstring> DecodeUtf16(std::string_view bytes, bool bigEndian) {
+    if (bytes.size() % 2 != 0) {
+        return std::nullopt;
+    }
+    std::wstring result(bytes.size() / 2, L'\0');
+    for (size_t i = 0; i < result.size(); ++i) {
+        const auto first = static_cast<unsigned char>(bytes[i * 2]);
+        const auto second = static_cast<unsigned char>(bytes[i * 2 + 1]);
+        result[i] = static_cast<wchar_t>(bigEndian ? ((first << 8) | second) : (first | (second << 8)));
+    }
+    return result;
+}
+
+std::optional<std::wstring> DecodeBytes(std::string_view bytes, TextEncoding encoding) {
+    switch (encoding) {
+    case TextEncoding::Utf8:
+    case TextEncoding::Utf8Bom:
+        return DecodeCodePage(bytes, CP_UTF8, MB_ERR_INVALID_CHARS);
+    case TextEncoding::Utf16Le:
+        return DecodeUtf16(bytes, false);
+    case TextEncoding::Utf16Be:
+        return DecodeUtf16(bytes, true);
+    case TextEncoding::Gbk:
+        return DecodeCodePage(bytes, 936, 0);
+    case TextEncoding::Ansi:
+        return DecodeCodePage(bytes, CP_ACP, 0);
+    default:
+        return std::nullopt;
+    }
+}
+
+std::optional<std::wstring> DecodeFileBytes(std::string bytes, TextEncoding requested, TextEncoding& actual) {
+    if (bytes.size() >= 3 && static_cast<unsigned char>(bytes[0]) == 0xEF && static_cast<unsigned char>(bytes[1]) == 0xBB && static_cast<unsigned char>(bytes[2]) == 0xBF) {
+        bytes.erase(0, 3);
+        actual = TextEncoding::Utf8Bom;
+        return DecodeBytes(bytes, TextEncoding::Utf8);
+    }
+    if (bytes.size() >= 2 && static_cast<unsigned char>(bytes[0]) == 0xFF && static_cast<unsigned char>(bytes[1]) == 0xFE) {
+        bytes.erase(0, 2);
+        actual = TextEncoding::Utf16Le;
+        return DecodeBytes(bytes, TextEncoding::Utf16Le);
+    }
+    if (bytes.size() >= 2 && static_cast<unsigned char>(bytes[0]) == 0xFE && static_cast<unsigned char>(bytes[1]) == 0xFF) {
+        bytes.erase(0, 2);
+        actual = TextEncoding::Utf16Be;
+        return DecodeBytes(bytes, TextEncoding::Utf16Be);
+    }
+    actual = requested;
+    return DecodeBytes(bytes, requested);
+}
+
+std::optional<std::wstring> AutoDecodeFileBytes(const std::string& bytes, TextEncoding& actual) {
+    if (auto decoded = DecodeFileBytes(bytes, TextEncoding::Utf8, actual)) {
+        return decoded;
+    }
+    actual = TextEncoding::Ansi;
+    return DecodeBytes(bytes, TextEncoding::Ansi);
+}
+
+std::optional<std::string> EncodeCodePage(std::wstring_view text, UINT codePage) {
+    if (text.empty()) {
+        return std::string{};
+    }
+    int needed = WideCharToMultiByte(codePage, 0, text.data(), static_cast<int>(text.size()), nullptr, 0, nullptr, nullptr);
+    if (needed <= 0) {
+        return std::nullopt;
+    }
+    std::string result(static_cast<size_t>(needed), '\0');
+    if (WideCharToMultiByte(codePage, 0, text.data(), static_cast<int>(text.size()), result.data(), needed, nullptr, nullptr) <= 0) {
+        return std::nullopt;
+    }
+    return result;
+}
+
+std::optional<std::string> EncodeText(std::wstring_view text, TextEncoding encoding) {
+    switch (encoding) {
+    case TextEncoding::Utf8:
+        return EncodeCodePage(text, CP_UTF8);
+    case TextEncoding::Utf8Bom:
+        if (auto encoded = EncodeCodePage(text, CP_UTF8)) {
+            encoded->insert(0, "\xEF\xBB\xBF", 3);
+            return encoded;
+        }
+        return std::nullopt;
+    case TextEncoding::Gbk:
+        return EncodeCodePage(text, 936);
+    case TextEncoding::Ansi:
+        return EncodeCodePage(text, CP_ACP);
+    case TextEncoding::Utf16Le: {
+        std::string result;
+        result.push_back(static_cast<char>(0xFF));
+        result.push_back(static_cast<char>(0xFE));
+        for (wchar_t ch : text) {
+            result.push_back(static_cast<char>(ch & 0xFF));
+            result.push_back(static_cast<char>((ch >> 8) & 0xFF));
+        }
+        return result;
+    }
+    case TextEncoding::Utf16Be: {
+        std::string result;
+        result.push_back(static_cast<char>(0xFE));
+        result.push_back(static_cast<char>(0xFF));
+        for (wchar_t ch : text) {
+            result.push_back(static_cast<char>((ch >> 8) & 0xFF));
+            result.push_back(static_cast<char>(ch & 0xFF));
+        }
+        return result;
+    }
+    default:
+        return std::nullopt;
+    }
+}
 
 std::wstring ToWide(std::string_view value) {
     if (value.empty()) {
@@ -148,6 +392,51 @@ std::wstring ExtensionOf(const std::wstring& path) {
     std::wstring name = Lower(BaseName(path));
     const size_t dot = name.find_last_of(L'.');
     return dot == std::wstring::npos ? L"" : name.substr(dot);
+}
+
+bool FileExists(const std::wstring& path) {
+    const DWORD attrs = GetFileAttributesW(path.c_str());
+    return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0;
+}
+
+std::wstring ModuleDirectory() {
+    std::array<wchar_t, MAX_PATH> path{};
+    GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size()));
+    std::wstring result(path.data());
+    const size_t slash = result.find_last_of(L"\\/");
+    return slash == std::wstring::npos ? L"." : result.substr(0, slash);
+}
+
+std::wstring SettingsPath() {
+    return ModuleDirectory() + L"\\Note.ini";
+}
+
+std::wstring EscapeIniValue(std::wstring value) {
+    std::replace(value.begin(), value.end(), L'\n', L' ');
+    std::replace(value.begin(), value.end(), L'\r', L' ');
+    return value;
+}
+
+Theme MakeTheme(bool dark) {
+    if (dark) {
+        return {};
+    }
+    Theme theme;
+    theme.background = RGB(250, 250, 250);
+    theme.chrome = RGB(242, 244, 247);
+    theme.border = RGB(205, 211, 219);
+    theme.foreground = RGB(36, 41, 47);
+    theme.selection = RGB(205, 224, 255);
+    theme.currentLine = RGB(238, 242, 247);
+    theme.lineNumber = RGB(106, 115, 125);
+    theme.keyword = RGB(128, 90, 213);
+    theme.type = RGB(3, 102, 214);
+    theme.string = RGB(34, 134, 58);
+    theme.comment = RGB(87, 96, 106);
+    theme.number = RGB(181, 111, 23);
+    theme.operatorColor = RGB(9, 105, 218);
+    theme.tag = RGB(207, 34, 46);
+    return theme;
 }
 
 Language DetectLanguage(const std::wstring& path) {
@@ -425,7 +714,10 @@ private:
     HFONT editorFont_ = nullptr;
     Theme theme_;
     UiLanguage uiLanguage_ = UiLanguage::Zh;
+    bool darkTheme_ = true;
+    bool wordWrap_ = true;
     std::vector<Document> documents_;
+    std::vector<std::wstring> recentFiles_;
     int activeIndex_ = -1;
     UINT findMsg_ = 0;
     FINDREPLACEW findReplace_ = {};
@@ -434,27 +726,64 @@ private:
     std::array<wchar_t, 256> replaceBuffer_ = {};
     bool applyingStyle_ = false;
     bool closing_ = false;
+    RECT statusWrapRect_ = {};
+    RECT statusLineEndingRect_ = {};
+    RECT statusEncodingRect_ = {};
 
     static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
     static LRESULT CALLBACK EditProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR id, DWORD_PTR ref);
+    static LRESULT CALLBACK GutterProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR id, DWORD_PTR ref);
+    static LRESULT CALLBACK TabBarProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR id, DWORD_PTR ref);
+    static LRESULT CALLBACK StatusProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR id, DWORD_PTR ref);
     LRESULT HandleMessage(UINT msg, WPARAM wp, LPARAM lp);
 
+    void LoadSettings();
+    void SaveSettings();
     void CreateMainWindow(int show);
     void CreateMenus();
     void CreateControls();
     void Layout();
     void ApplyUiTheme();
     HWND CreateEditor();
+    HWND CreateGutter();
     void NewDocument();
     bool OpenDocument(const std::wstring& path);
+    void OpenCommandLineFiles();
+    void OpenDroppedFiles(HDROP drop);
     bool SaveDocument(int index);
     bool SaveDocumentAs(int index);
     bool CloseDocument(int index);
+    void CloseOtherDocuments(int index);
+    void CloseRightDocuments(int index);
+    void CloseAllDocuments();
     void ActivateDocument(int index);
+    void ActivateNextDocument(int direction);
     void UpdateTabTitle(int index);
     void UpdateStatus();
+    void UpdateStatusSegmentHitRect(RECT& target, const std::wstring& prefix, const std::wstring& text);
+    void UpdateWindowTitle();
+    void AddRecentFile(const std::wstring& path);
+    std::wstring DisplayTitle(int index) const;
+    void PaintTabBar(HDC dc);
+    void DrawTabItem(HDC dc, int index, RECT rc);
+    int HitTestTab(POINT pt) const;
+    int HitTestTabClose(POINT pt) const;
     void ApplyEditorTheme(HWND edit);
-    void ApplySyntax(Document& doc);
+    void ApplyEditorParagraphFormat(HWND edit);
+    void ApplyAllEditorThemes();
+    void ApplySyntax(Document& doc, bool force = false);
+    void ScheduleSyntax(Document& doc);
+    void ApplyPendingSyntax();
+    void PaintGutter(HWND gutter, HDC dc);
+    void InvalidateActiveGutter();
+    void SetWordWrap(bool enabled);
+    void ToggleTheme();
+    void ShowLineEndingMenu(POINT screenPt);
+    void ConvertActiveLineEnding(LineEnding lineEnding);
+    void ShowEncodingMenu(POINT screenPt);
+    void ReopenActiveWithEncoding(TextEncoding encoding);
+    void ConvertActiveToEncoding(TextEncoding encoding);
+    void InsertAutoIndent(HWND edit);
     void MarkModified(HWND edit);
     void ShowOpenDialog();
     void ShowSaveDialog();
@@ -483,6 +812,11 @@ std::wstring App::T(std::wstring_view key) const {
         {L"save", L"保存(&S)\tCtrl+S", L"&Save\tCtrl+S"},
         {L"save_as", L"另存为(&A)...", L"Save &As..."},
         {L"close", L"关闭标签(&W)\tCtrl+W", L"&Close Tab\tCtrl+W"},
+        {L"close_plain", L"关闭标签", L"Close Tab"},
+        {L"close_other", L"关闭其他标签", L"Close Other Tabs"},
+        {L"close_right", L"关闭右侧标签", L"Close Tabs to the Right"},
+        {L"close_all", L"关闭所有标签", L"Close All Tabs"},
+        {L"recent_files", L"最近文件", L"Recent Files"},
         {L"exit", L"退出(&X)", L"E&xit"},
         {L"edit", L"编辑(&E)", L"&Edit"},
         {L"undo", L"撤销(&U)\tCtrl+Z", L"&Undo\tCtrl+Z"},
@@ -494,13 +828,31 @@ std::wstring App::T(std::wstring_view key) const {
         {L"find", L"查找(&F)...\tCtrl+F", L"&Find...\tCtrl+F"},
         {L"replace", L"替换(&R)...\tCtrl+H", L"&Replace...\tCtrl+H"},
         {L"view", L"视图(&V)", L"&View"},
+        {L"word_wrap", L"自动换行", L"Word Wrap"},
+        {L"light_theme", L"切换到浅色主题", L"Switch to Light Theme"},
+        {L"dark_theme", L"切换到深色主题", L"Switch to Dark Theme"},
+        {L"previous_tab", L"上一个标签\tCtrl+PgUp", L"Previous Tab\tCtrl+PgUp"},
+        {L"next_tab", L"下一个标签\tCtrl+PgDn", L"Next Tab\tCtrl+PgDn"},
         {L"toggle_language", L"切换界面语言", L"Toggle UI Language"},
         {L"untitled", L"未命名", L"Untitled"},
         {L"modified", L"已修改", L"Modified"},
         {L"ready", L"就绪", L"Ready"},
+        {L"ln", L"行", L"Ln"},
+        {L"col", L"列", L"Col"},
+        {L"wrap", L"自动换行", L"Wrap"},
+        {L"no_wrap", L"不换行", L"No Wrap"},
+        {L"highlight_limited", L"高亮已限制", L"Highlight limited"},
+        {L"bracket_ok", L"括号匹配", L"Bracket OK"},
+        {L"bracket_missing", L"缺少匹配括号", L"Bracket missing"},
         {L"save_changes", L"文件已修改，是否保存？", L"This file has been modified. Save changes?"},
         {L"error_open", L"无法打开文件。", L"Unable to open file."},
         {L"error_save", L"无法保存文件。", L"Unable to save file."},
+        {L"reopen_with_encoding", L"以其他编码重新打开", L"Reopen with Other Encoding"},
+        {L"convert_to_encoding", L"转换为其他编码并保存", L"Convert and Save with Other Encoding"},
+        {L"select_line_ending", L"选择行尾序列", L"Select End of Line Sequence"},
+        {L"encoding_need_file", L"当前标签页尚未保存，无法重新按编码打开。", L"Save this tab before reopening it with another encoding."},
+        {L"encoding_discard_changes", L"重新打开会放弃当前标签页未保存的修改。是否继续？", L"Reopening will discard unsaved changes in this tab. Continue?"},
+        {L"error_encoding", L"无法使用所选编码处理该文件。", L"Unable to process this file with the selected encoding."},
     };
     for (const Entry& entry : entries) {
         if (entry.key == key) {
@@ -518,7 +870,9 @@ int App::Run(HINSTANCE instance, int show) {
     InitCommonControlsEx(&icc);
     findMsg_ = RegisterWindowMessageW(FINDMSGSTRINGW);
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    LoadSettings();
     CreateMainWindow(show);
+    OpenCommandLineFiles();
 
     MSG msg{};
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
@@ -529,6 +883,44 @@ int App::Run(HINSTANCE instance, int show) {
         DispatchMessageW(&msg);
     }
     return static_cast<int>(msg.wParam);
+}
+
+void App::LoadSettings() {
+    darkTheme_ = GetPrivateProfileIntW(L"View", L"DarkTheme", 1, SettingsPath().c_str()) != 0;
+    wordWrap_ = GetPrivateProfileIntW(L"Editor", L"WordWrap", 1, SettingsPath().c_str()) != 0;
+    uiLanguage_ = GetPrivateProfileIntW(L"View", L"Language", 0, SettingsPath().c_str()) == 0 ? UiLanguage::Zh : UiLanguage::En;
+    theme_ = MakeTheme(darkTheme_);
+
+    recentFiles_.clear();
+    for (int i = 0; i < kMaxRecentFiles; ++i) {
+        std::array<wchar_t, MAX_PATH> value{};
+        std::wstring key = L"File" + std::to_wstring(i);
+        GetPrivateProfileStringW(L"Recent", key.c_str(), L"", value.data(), static_cast<DWORD>(value.size()), SettingsPath().c_str());
+        if (value[0] != L'\0' && FileExists(value.data())) {
+            recentFiles_.push_back(value.data());
+        }
+    }
+}
+
+void App::SaveSettings() {
+    const std::wstring path = SettingsPath();
+    WritePrivateProfileStringW(L"View", L"DarkTheme", darkTheme_ ? L"1" : L"0", path.c_str());
+    WritePrivateProfileStringW(L"View", L"Language", uiLanguage_ == UiLanguage::Zh ? L"0" : L"1", path.c_str());
+    WritePrivateProfileStringW(L"Editor", L"WordWrap", wordWrap_ ? L"1" : L"0", path.c_str());
+
+    RECT rc{};
+    if (hwnd_ && GetWindowRect(hwnd_, &rc)) {
+        WritePrivateProfileStringW(L"Window", L"Left", std::to_wstring(rc.left).c_str(), path.c_str());
+        WritePrivateProfileStringW(L"Window", L"Top", std::to_wstring(rc.top).c_str(), path.c_str());
+        WritePrivateProfileStringW(L"Window", L"Width", std::to_wstring(rc.right - rc.left).c_str(), path.c_str());
+        WritePrivateProfileStringW(L"Window", L"Height", std::to_wstring(rc.bottom - rc.top).c_str(), path.c_str());
+        WritePrivateProfileStringW(L"Window", L"Maximized", IsZoomed(hwnd_) ? L"1" : L"0", path.c_str());
+    }
+
+    for (int i = 0; i < kMaxRecentFiles; ++i) {
+        std::wstring key = L"File" + std::to_wstring(i);
+        WritePrivateProfileStringW(L"Recent", key.c_str(), i < static_cast<int>(recentFiles_.size()) ? EscapeIniValue(recentFiles_[i]).c_str() : L"", path.c_str());
+    }
 }
 
 LRESULT CALLBACK App::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -552,6 +944,9 @@ LRESULT CALLBACK App::EditProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_P
             }
         }
     }
+    if (msg == WM_VSCROLL || msg == WM_MOUSEWHEEL || msg == WM_KEYUP || msg == WM_LBUTTONUP) {
+        app->InvalidateActiveGutter();
+    }
     if (msg == WM_KEYDOWN && (GetKeyState(VK_CONTROL) & 0x8000) != 0) {
         const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
         UINT command = 0;
@@ -567,6 +962,12 @@ LRESULT CALLBACK App::EditProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_P
             break;
         case 'W':
             command = ID_FILE_CLOSE;
+            break;
+        case VK_PRIOR:
+            command = ID_TAB_PREV;
+            break;
+        case VK_NEXT:
+            command = ID_TAB_NEXT;
             break;
         case 'F':
             command = ID_EDIT_FIND;
@@ -591,6 +992,97 @@ LRESULT CALLBACK App::EditProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_P
     return DefSubclassProc(hwnd, msg, wp, lp);
 }
 
+LRESULT CALLBACK App::GutterProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR ref) {
+    auto* app = reinterpret_cast<App*>(ref);
+    if (msg == WM_PAINT) {
+        PAINTSTRUCT ps{};
+        HDC dc = BeginPaint(hwnd, &ps);
+        app->PaintGutter(hwnd, dc);
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+    if (msg == WM_ERASEBKGND) {
+        return 1;
+    }
+    return DefSubclassProc(hwnd, msg, wp, lp);
+}
+
+LRESULT CALLBACK App::TabBarProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR ref) {
+    auto* app = reinterpret_cast<App*>(ref);
+    switch (msg) {
+    case WM_PAINT: {
+        PAINTSTRUCT ps{};
+        HDC dc = BeginPaint(hwnd, &ps);
+        app->PaintTabBar(dc);
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_LBUTTONDOWN: {
+        POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+        ClientToScreen(hwnd, &pt);
+        const int closeIndex = app->HitTestTabClose(pt);
+        if (closeIndex >= 0) {
+            app->CloseDocument(closeIndex);
+            return 0;
+        }
+        const int tabIndex = app->HitTestTab(pt);
+        if (tabIndex >= 0) {
+            app->ActivateDocument(tabIndex);
+            return 0;
+        }
+        break;
+    }
+    case WM_RBUTTONUP: {
+        POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+        ClientToScreen(hwnd, &pt);
+        SendMessageW(app->hwnd_, WM_CONTEXTMENU, reinterpret_cast<WPARAM>(hwnd), MAKELPARAM(pt.x, pt.y));
+        return 0;
+    }
+    default:
+        break;
+    }
+    return DefSubclassProc(hwnd, msg, wp, lp);
+}
+
+LRESULT CALLBACK App::StatusProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR ref) {
+    auto* app = reinterpret_cast<App*>(ref);
+    switch (msg) {
+    case WM_SETCURSOR: {
+        POINT pt{};
+        GetCursorPos(&pt);
+        ScreenToClient(hwnd, &pt);
+        if (PtInRect(&app->statusWrapRect_, pt) || PtInRect(&app->statusLineEndingRect_, pt) || PtInRect(&app->statusEncodingRect_, pt)) {
+            SetCursor(LoadCursorW(nullptr, IDC_HAND));
+            return TRUE;
+        }
+        break;
+    }
+    case WM_LBUTTONUP: {
+        POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+        if (PtInRect(&app->statusWrapRect_, pt)) {
+            app->SetWordWrap(!app->wordWrap_);
+            return 0;
+        }
+        if (PtInRect(&app->statusLineEndingRect_, pt)) {
+            ClientToScreen(hwnd, &pt);
+            app->ShowLineEndingMenu(pt);
+            return 0;
+        }
+        if (PtInRect(&app->statusEncodingRect_, pt)) {
+            ClientToScreen(hwnd, &pt);
+            app->ShowEncodingMenu(pt);
+            return 0;
+        }
+        break;
+    }
+    default:
+        break;
+    }
+    return DefSubclassProc(hwnd, msg, wp, lp);
+}
+
 void App::CreateMainWindow(int show) {
     WNDCLASSW wc{};
     wc.hInstance = instance_;
@@ -605,9 +1097,15 @@ void App::CreateMainWindow(int show) {
         return;
     }
 
+    const std::wstring settings = SettingsPath();
+    int left = GetPrivateProfileIntW(L"Window", L"Left", CW_USEDEFAULT, settings.c_str());
+    int top = GetPrivateProfileIntW(L"Window", L"Top", CW_USEDEFAULT, settings.c_str());
+    int width = GetPrivateProfileIntW(L"Window", L"Width", 1100, settings.c_str());
+    int height = GetPrivateProfileIntW(L"Window", L"Height", 760, settings.c_str());
+
     hwnd_ = CreateWindowExW(
         0, wc.lpszClassName, T(L"app").c_str(), WS_OVERLAPPEDWINDOW,
-        CW_USEDEFAULT, CW_USEDEFAULT, 1100, 760,
+        left, top, width, height,
         nullptr, nullptr, instance_, this);
     if (!hwnd_) {
         FatalWin32(L"CreateWindowExW(main window)");
@@ -617,7 +1115,8 @@ void App::CreateMainWindow(int show) {
     CreateMenus();
     CreateControls();
     NewDocument();
-    ShowWindow(hwnd_, show);
+    DragAcceptFiles(hwnd_, TRUE);
+    ShowWindow(hwnd_, GetPrivateProfileIntW(L"Window", L"Maximized", 0, settings.c_str()) ? SW_SHOWMAXIMIZED : show);
     UpdateWindow(hwnd_);
 }
 
@@ -630,6 +1129,17 @@ void App::CreateMenus() {
     AppendMenuW(file, MF_STRING, ID_FILE_SAVE_AS, T(L"save_as").c_str());
     AppendMenuW(file, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(file, MF_STRING, ID_FILE_CLOSE, T(L"close").c_str());
+    AppendMenuW(file, MF_STRING, ID_FILE_CLOSE_OTHER, T(L"close_other").c_str());
+    AppendMenuW(file, MF_STRING, ID_FILE_CLOSE_RIGHT, T(L"close_right").c_str());
+    AppendMenuW(file, MF_STRING, ID_FILE_CLOSE_ALL, T(L"close_all").c_str());
+    if (!recentFiles_.empty()) {
+        HMENU recent = CreatePopupMenu();
+        for (int i = 0; i < static_cast<int>(recentFiles_.size()); ++i) {
+            std::wstring label = std::to_wstring(i + 1) + L". " + BaseName(recentFiles_[i]);
+            AppendMenuW(recent, MF_STRING, kRecentBase + i, label.c_str());
+        }
+        AppendMenuW(file, MF_POPUP, reinterpret_cast<UINT_PTR>(recent), T(L"recent_files").c_str());
+    }
     AppendMenuW(file, MF_STRING, ID_FILE_EXIT, T(L"exit").c_str());
     AppendMenuW(main, MF_POPUP, reinterpret_cast<UINT_PTR>(file), T(L"file").c_str());
 
@@ -647,6 +1157,12 @@ void App::CreateMenus() {
     AppendMenuW(main, MF_POPUP, reinterpret_cast<UINT_PTR>(edit), T(L"edit").c_str());
 
     HMENU view = CreatePopupMenu();
+    AppendMenuW(view, MF_STRING | (wordWrap_ ? MF_CHECKED : MF_UNCHECKED), ID_VIEW_WORD_WRAP, T(L"word_wrap").c_str());
+    AppendMenuW(view, MF_STRING, ID_VIEW_TOGGLE_THEME, darkTheme_ ? T(L"light_theme").c_str() : T(L"dark_theme").c_str());
+    AppendMenuW(view, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(view, MF_STRING, ID_TAB_PREV, T(L"previous_tab").c_str());
+    AppendMenuW(view, MF_STRING, ID_TAB_NEXT, T(L"next_tab").c_str());
+    AppendMenuW(view, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(view, MF_STRING, ID_VIEW_TOGGLE_LANGUAGE, T(L"toggle_language").c_str());
     AppendMenuW(main, MF_POPUP, reinterpret_cast<UINT_PTR>(view), T(L"view").c_str());
 
@@ -659,9 +1175,9 @@ void App::CreateControls() {
     editorFont_ = CreateFontW(-17, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
         OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, FIXED_PITCH | FF_MODERN, L"Cascadia Mono");
 
-    tabs_ = CreateWindowExW(0, WC_TABCONTROLW, L"", WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS,
+    tabs_ = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | SS_NOTIFY,
         0, 0, 0, 0, hwnd_, nullptr, instance_, nullptr);
-    status_ = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_LEFT | SS_CENTERIMAGE,
+    status_ = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | SS_LEFT | SS_CENTERIMAGE | SS_NOTIFY,
         0, 0, 0, 0, hwnd_, nullptr, instance_, nullptr);
     if (!tabs_ || !status_) {
         FatalWin32(L"CreateControls");
@@ -669,7 +1185,9 @@ void App::CreateControls() {
         return;
     }
     SendMessageW(tabs_, WM_SETFONT, reinterpret_cast<WPARAM>(uiFont_), TRUE);
+    SetWindowSubclass(tabs_, App::TabBarProc, 1, reinterpret_cast<DWORD_PTR>(this));
     SendMessageW(status_, WM_SETFONT, reinterpret_cast<WPARAM>(uiFont_), TRUE);
+    SetWindowSubclass(status_, App::StatusProc, 1, reinterpret_cast<DWORD_PTR>(this));
     ApplyUiTheme();
 }
 
@@ -682,7 +1200,7 @@ void App::ApplyUiTheme() {
 
 HWND App::CreateEditor() {
     HWND edit = CreateWindowExW(0, MSFTEDIT_CLASS, L"",
-        WS_CHILD | WS_VSCROLL | WS_HSCROLL | ES_MULTILINE | ES_WANTRETURN | ES_NOHIDESEL | ES_AUTOHSCROLL | ES_AUTOVSCROLL,
+        WS_CHILD | WS_CLIPSIBLINGS | WS_VSCROLL | WS_HSCROLL | ES_MULTILINE | ES_WANTRETURN | ES_NOHIDESEL | ES_AUTOHSCROLL | ES_AUTOVSCROLL,
         0, 0, 0, 0, hwnd_, nullptr, instance_, nullptr);
     if (!edit) {
         FatalWin32(L"CreateWindowExW(editor)");
@@ -694,7 +1212,21 @@ HWND App::CreateEditor() {
     SendMessageW(edit, EM_SETLIMITTEXT, 0, 0);
     SetWindowSubclass(edit, App::EditProc, 1, reinterpret_cast<DWORD_PTR>(this));
     ApplyEditorTheme(edit);
+    SendMessageW(edit, EM_SETTARGETDEVICE, 0, wordWrap_ ? 0 : 1);
+    ShowScrollBar(edit, SB_HORZ, !wordWrap_);
     return edit;
+}
+
+HWND App::CreateGutter() {
+    HWND gutter = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS,
+        0, 0, 0, 0, hwnd_, nullptr, instance_, nullptr);
+    if (!gutter) {
+        FatalWin32(L"CreateWindowExW(gutter)");
+        return nullptr;
+    }
+    SendMessageW(gutter, WM_SETFONT, reinterpret_cast<WPARAM>(editorFont_), TRUE);
+    SetWindowSubclass(gutter, App::GutterProc, 1, reinterpret_cast<DWORD_PTR>(this));
+    return gutter;
 }
 
 void App::ApplyEditorTheme(HWND edit) {
@@ -708,42 +1240,61 @@ void App::ApplyEditorTheme(HWND edit) {
     fmt.dwMask = CFM_COLOR | CFM_BACKCOLOR | CFM_FACE | CFM_SIZE;
     fmt.crTextColor = theme_.foreground;
     fmt.crBackColor = theme_.background;
-    fmt.yHeight = 210;
+    fmt.yHeight = kEditorFontTwips;
     wcscpy_s(fmt.szFaceName, L"Cascadia Mono");
     SendMessageW(edit, EM_SETCHARFORMAT, SCF_SELECTION, reinterpret_cast<LPARAM>(&fmt));
+    ApplyEditorParagraphFormat(edit);
     SendMessageW(edit, EM_EXSETSEL, 0, reinterpret_cast<LPARAM>(&saved));
     SendMessageW(edit, WM_SETREDRAW, TRUE, 0);
     InvalidateRect(edit, nullptr, TRUE);
+}
+
+void App::ApplyEditorParagraphFormat(HWND edit) {
+    PARAFORMAT2 paragraph{};
+    paragraph.cbSize = sizeof(paragraph);
+    paragraph.dwMask = PFM_LINESPACING | PFM_SPACEBEFORE | PFM_SPACEAFTER;
+    paragraph.bLineSpacingRule = 4;
+    paragraph.dyLineSpacing = kEditorLineSpacingTwips;
+    paragraph.dySpaceBefore = 0;
+    paragraph.dySpaceAfter = 0;
+    SendMessageW(edit, EM_SETPARAFORMAT, 0, reinterpret_cast<LPARAM>(&paragraph));
 }
 
 void App::Layout() {
     RECT rc{};
     GetClientRect(hwnd_, &rc);
     MoveWindow(tabs_, 0, 0, rc.right, kTabHeight, TRUE);
-    MoveWindow(status_, 0, rc.bottom - kStatusHeight, rc.right, kStatusHeight, TRUE);
+    const int statusTop = std::max<LONG>(kTabHeight, rc.bottom - kStatusHeight);
+    MoveWindow(status_, 0, statusTop, rc.right, kStatusHeight, TRUE);
     for (Document& doc : documents_) {
-        MoveWindow(doc.edit, 0, kTabHeight, rc.right, std::max<LONG>(0, rc.bottom - kTabHeight - kStatusHeight), TRUE);
+        const int editorHeight = std::max<LONG>(0, statusTop - kTabHeight);
+        MoveWindow(doc.gutter, 0, kTabHeight, kGutterWidth, editorHeight, TRUE);
+        MoveWindow(doc.edit, kGutterWidth, kTabHeight, std::max<LONG>(0, rc.right - kGutterWidth), editorHeight, TRUE);
     }
+    SetWindowPos(status_, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    InvalidateRect(status_, nullptr, TRUE);
 }
 
 void App::NewDocument() {
     Document doc;
     doc.edit = CreateEditor();
-    if (!doc.edit) {
+    doc.gutter = CreateGutter();
+    if (!doc.edit || !doc.gutter) {
         return;
     }
     doc.title = T(L"untitled");
     doc.language = Language::Plain;
     documents_.push_back(doc);
-    TCITEMW item{};
-    item.mask = TCIF_TEXT;
-    item.pszText = documents_.back().title.data();
-    TabCtrl_InsertItem(tabs_, static_cast<int>(documents_.size() - 1), &item);
     ActivateDocument(static_cast<int>(documents_.size() - 1));
+    InvalidateRect(tabs_, nullptr, TRUE);
     Layout();
 }
 
 bool App::OpenDocument(const std::wstring& path) {
+    if (!FileExists(path)) {
+        MessageBoxW(hwnd_, T(L"error_open").c_str(), T(L"app").c_str(), MB_ICONERROR);
+        return false;
+    }
     std::ifstream file(path, std::ios::binary);
     if (!file) {
         MessageBoxW(hwnd_, T(L"error_open").c_str(), T(L"app").c_str(), MB_ICONERROR);
@@ -751,30 +1302,68 @@ bool App::OpenDocument(const std::wstring& path) {
     }
     std::ostringstream buffer;
     buffer << file.rdbuf();
-    std::string bytes = buffer.str();
-    if (bytes.size() >= 3 && static_cast<unsigned char>(bytes[0]) == 0xEF && static_cast<unsigned char>(bytes[1]) == 0xBB && static_cast<unsigned char>(bytes[2]) == 0xBF) {
-        bytes.erase(0, 3);
+    TextEncoding encoding = TextEncoding::Utf8;
+    std::optional<std::wstring> decoded = AutoDecodeFileBytes(buffer.str(), encoding);
+    if (!decoded) {
+        MessageBoxW(hwnd_, T(L"error_open").c_str(), T(L"app").c_str(), MB_ICONERROR);
+        return false;
     }
+    const LineEnding lineEnding = DetectLineEnding(*decoded);
 
     Document doc;
     doc.edit = CreateEditor();
-    if (!doc.edit) {
+    doc.gutter = CreateGutter();
+    if (!doc.edit || !doc.gutter) {
         return false;
     }
     doc.path = path;
     doc.title = BaseName(path);
     doc.language = DetectLanguage(path);
+    doc.encoding = encoding;
+    doc.lineEnding = lineEnding;
     documents_.push_back(doc);
-    SetText(documents_.back().edit, ToWide(bytes));
+    SetText(documents_.back().edit, *decoded);
     documents_.back().modified = false;
 
-    TCITEMW item{};
-    item.mask = TCIF_TEXT;
-    item.pszText = documents_.back().title.data();
-    TabCtrl_InsertItem(tabs_, static_cast<int>(documents_.size() - 1), &item);
     ActivateDocument(static_cast<int>(documents_.size() - 1));
-    ApplySyntax(documents_.back());
+    InvalidateRect(tabs_, nullptr, TRUE);
+    ApplySyntax(documents_.back(), true);
+    AddRecentFile(path);
     return true;
+}
+
+void App::OpenCommandLineFiles() {
+    int argc = 0;
+    LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    if (!argv) {
+        return;
+    }
+    int opened = 0;
+    for (int i = 1; i < argc; ++i) {
+        if (FileExists(argv[i]) && OpenDocument(argv[i])) {
+            ++opened;
+        }
+    }
+    LocalFree(argv);
+    if (opened > 0 && !documents_.empty() && documents_.front().path.empty() && !documents_.front().modified && documents_.front().title == T(L"untitled")) {
+        CloseDocument(0);
+    }
+}
+
+void App::OpenDroppedFiles(HDROP drop) {
+    const UINT count = DragQueryFileW(drop, 0xFFFFFFFF, nullptr, 0);
+    int opened = 0;
+    for (UINT i = 0; i < count; ++i) {
+        std::array<wchar_t, MAX_PATH> path{};
+        DragQueryFileW(drop, i, path.data(), static_cast<UINT>(path.size()));
+        if (FileExists(path.data()) && OpenDocument(path.data())) {
+            ++opened;
+        }
+    }
+    DragFinish(drop);
+    if (opened > 0 && documents_.size() > 1 && documents_.front().path.empty() && !documents_.front().modified && documents_.front().title == T(L"untitled")) {
+        CloseDocument(0);
+    }
 }
 
 bool App::SaveDocument(int index) {
@@ -789,11 +1378,18 @@ bool App::SaveDocument(int index) {
         MessageBoxW(hwnd_, T(L"error_save").c_str(), T(L"app").c_str(), MB_ICONERROR);
         return false;
     }
-    const std::string bytes = ToUtf8(TextOf(documents_[index].edit));
-    file.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+    const std::wstring text = NormalizeLineEndings(TextOf(documents_[index].edit), documents_[index].lineEnding);
+    std::optional<std::string> bytes = EncodeText(text, documents_[index].encoding);
+    if (!bytes) {
+        MessageBoxW(hwnd_, T(L"error_encoding").c_str(), T(L"app").c_str(), MB_ICONERROR);
+        return false;
+    }
+    file.write(bytes->data(), static_cast<std::streamsize>(bytes->size()));
     documents_[index].modified = false;
     UpdateTabTitle(index);
     UpdateStatus();
+    UpdateWindowTitle();
+    AddRecentFile(documents_[index].path);
     return true;
 }
 
@@ -817,7 +1413,8 @@ bool App::SaveDocumentAs(int index) {
     documents_[index].path = path.data();
     documents_[index].title = BaseName(documents_[index].path);
     documents_[index].language = DetectLanguage(documents_[index].path);
-    ApplySyntax(documents_[index]);
+    ApplySyntax(documents_[index], true);
+    AddRecentFile(documents_[index].path);
     return SaveDocument(index);
 }
 
@@ -835,14 +1432,15 @@ bool App::CloseDocument(int index) {
         }
     }
     DestroyWindow(documents_[index].edit);
+    DestroyWindow(documents_[index].gutter);
     documents_.erase(documents_.begin() + index);
-    TabCtrl_DeleteItem(tabs_, index);
     if (documents_.empty() && !closing_) {
         activeIndex_ = -1;
         NewDocument();
     } else if (!documents_.empty()) {
         ActivateDocument(std::min(index, static_cast<int>(documents_.size() - 1)));
     }
+    InvalidateRect(tabs_, nullptr, TRUE);
     return true;
 }
 
@@ -853,26 +1451,31 @@ void App::ActivateDocument(int index) {
     activeIndex_ = index;
     for (int i = 0; i < static_cast<int>(documents_.size()); ++i) {
         ShowWindow(documents_[i].edit, i == index ? SW_SHOW : SW_HIDE);
+        ShowWindow(documents_[i].gutter, i == index ? SW_SHOW : SW_HIDE);
     }
-    TabCtrl_SetCurSel(tabs_, index);
     SetFocus(documents_[index].edit);
     Layout();
     UpdateStatus();
+    UpdateWindowTitle();
+    InvalidateActiveGutter();
+    InvalidateRect(tabs_, nullptr, TRUE);
 }
 
 void App::UpdateTabTitle(int index) {
     if (index < 0 || index >= static_cast<int>(documents_.size())) {
         return;
     }
-    std::wstring text = documents_[index].title + (documents_[index].modified ? L" *" : L"");
-    TCITEMW item{};
-    item.mask = TCIF_TEXT;
-    item.pszText = text.data();
-    TabCtrl_SetItem(tabs_, index, &item);
+    InvalidateRect(tabs_, nullptr, TRUE);
+    if (index == activeIndex_) {
+        UpdateWindowTitle();
+    }
 }
 
 void App::UpdateStatus() {
     if (activeIndex_ < 0 || activeIndex_ >= static_cast<int>(documents_.size())) {
+        statusWrapRect_ = {};
+        statusLineEndingRect_ = {};
+        statusEncodingRect_ = {};
         SetWindowTextW(status_, T(L"ready").c_str());
         return;
     }
@@ -880,15 +1483,495 @@ void App::UpdateStatus() {
     SendMessageW(documents_[activeIndex_].edit, EM_EXGETSEL, 0, reinterpret_cast<LPARAM>(&range));
     const LRESULT line = SendMessageW(documents_[activeIndex_].edit, EM_EXLINEFROMCHAR, 0, range.cpMin);
     const LRESULT lineStart = SendMessageW(documents_[activeIndex_].edit, EM_LINEINDEX, static_cast<WPARAM>(line), 0);
-    std::wstring status = L"  " + LanguageName(documents_[activeIndex_].language) + L"  |  Ln " + std::to_wstring(line + 1) + L", Col " + std::to_wstring(range.cpMin - lineStart + 1);
+    std::wstring status = L"  " + LanguageName(documents_[activeIndex_].language) + L"  |  " + T(L"ln") + L" " + std::to_wstring(line + 1) + L", " + T(L"col") + L" " + std::to_wstring(range.cpMin - lineStart + 1);
+    const std::wstring wrapPrefix = status + L"  |  ";
+    const std::wstring wrapText = wordWrap_ ? T(L"wrap") : T(L"no_wrap");
+    status = wrapPrefix + wrapText;
+    const std::wstring lineEndingPrefix = status + L"  |  ";
+    const std::wstring lineEndingText = LineEndingName(documents_[activeIndex_].lineEnding);
+    status = lineEndingPrefix + lineEndingText;
+    const std::wstring encodingPrefix = status + L"  |  ";
+    const std::wstring encodingText = EncodingName(documents_[activeIndex_].encoding);
+    status = encodingPrefix + encodingText;
+    if (documents_[activeIndex_].syntaxLimited) {
+        status += L"  |  " + T(L"highlight_limited");
+    }
+    const int statusTextLength = GetWindowTextLengthW(documents_[activeIndex_].edit);
+    const std::wstring text = statusTextLength <= kMaxHighlightedChars ? TextOf(documents_[activeIndex_].edit) : std::wstring{};
+    auto matching = [](wchar_t ch) -> wchar_t {
+        switch (ch) {
+        case L'(': return L')';
+        case L'[': return L']';
+        case L'{': return L'}';
+        case L')': return L'(';
+        case L']': return L'[';
+        case L'}': return L'{';
+        default: return 0;
+        }
+    };
+    long bracketPos = -1;
+    wchar_t bracket = 0;
+    if (!text.empty() && range.cpMin < static_cast<long>(text.size()) && matching(text[static_cast<size_t>(range.cpMin)])) {
+        bracketPos = range.cpMin;
+        bracket = text[static_cast<size_t>(range.cpMin)];
+    } else if (!text.empty() && range.cpMin > 0 && matching(text[static_cast<size_t>(range.cpMin - 1)])) {
+        bracketPos = range.cpMin - 1;
+        bracket = text[static_cast<size_t>(range.cpMin - 1)];
+    }
+    if (bracket) {
+        const wchar_t pair = matching(bracket);
+        int depth = 0;
+        bool found = false;
+        if (bracket == L'(' || bracket == L'[' || bracket == L'{') {
+            for (long i = bracketPos; i < static_cast<long>(text.size()); ++i) {
+                if (text[static_cast<size_t>(i)] == bracket) ++depth;
+                if (text[static_cast<size_t>(i)] == pair && --depth == 0) {
+                    found = true;
+                    break;
+                }
+            }
+        } else {
+            for (long i = bracketPos; i >= 0; --i) {
+                if (text[static_cast<size_t>(i)] == bracket) ++depth;
+                if (text[static_cast<size_t>(i)] == pair && --depth == 0) {
+                    found = true;
+                    break;
+                }
+            }
+        }
+        status += found ? L"  |  " + T(L"bracket_ok") : L"  |  " + T(L"bracket_missing");
+    }
     if (documents_[activeIndex_].modified) {
         status += L"  |  " + T(L"modified");
     }
     SetWindowTextW(status_, status.c_str());
+    UpdateStatusSegmentHitRect(statusWrapRect_, wrapPrefix, wrapText);
+    UpdateStatusSegmentHitRect(statusLineEndingRect_, lineEndingPrefix, lineEndingText);
+    UpdateStatusSegmentHitRect(statusEncodingRect_, encodingPrefix, encodingText);
 }
 
-void App::ApplySyntax(Document& doc) {
+void App::UpdateStatusSegmentHitRect(RECT& target, const std::wstring& prefix, const std::wstring& text) {
+    target = {};
+    HDC dc = GetDC(status_);
+    if (!dc) {
+        return;
+    }
+    HGDIOBJ oldFont = SelectObject(dc, uiFont_);
+    SIZE prefixSize{};
+    SIZE textSize{};
+    GetTextExtentPoint32W(dc, prefix.c_str(), static_cast<int>(prefix.size()), &prefixSize);
+    GetTextExtentPoint32W(dc, text.c_str(), static_cast<int>(text.size()), &textSize);
+    if (oldFont) {
+        SelectObject(dc, oldFont);
+    }
+    ReleaseDC(status_, dc);
+    RECT rc{};
+    GetClientRect(status_, &rc);
+    target.left = std::max<LONG>(0, prefixSize.cx - 2);
+    target.right = std::min(rc.right, prefixSize.cx + textSize.cx + 10);
+    target.top = 0;
+    target.bottom = rc.bottom;
+}
+
+void App::UpdateWindowTitle() {
+    std::wstring title = T(L"app");
+    if (activeIndex_ >= 0 && activeIndex_ < static_cast<int>(documents_.size())) {
+        title = documents_[activeIndex_].title + (documents_[activeIndex_].modified ? L" *" : L"") + L" - " + T(L"app");
+    }
+    SetWindowTextW(hwnd_, title.c_str());
+}
+
+void App::AddRecentFile(const std::wstring& path) {
+    if (path.empty()) {
+        return;
+    }
+    recentFiles_.erase(std::remove(recentFiles_.begin(), recentFiles_.end(), path), recentFiles_.end());
+    recentFiles_.insert(recentFiles_.begin(), path);
+    if (recentFiles_.size() > kMaxRecentFiles) {
+        recentFiles_.resize(kMaxRecentFiles);
+    }
+    CreateMenus();
+    SaveSettings();
+}
+
+std::wstring App::DisplayTitle(int index) const {
+    if (index < 0 || index >= static_cast<int>(documents_.size())) {
+        return {};
+    }
+    return documents_[index].title + (documents_[index].modified ? L" *" : L"");
+}
+
+void App::PaintTabBar(HDC dc) {
+    RECT rc{};
+    GetClientRect(tabs_, &rc);
+    HBRUSH bg = CreateSolidBrush(theme_.chrome);
+    FillRect(dc, &rc, bg);
+    DeleteObject(bg);
+    for (int i = 0; i < static_cast<int>(documents_.size()); ++i) {
+        RECT tabRc{i * kTabWidth, 0, (i + 1) * kTabWidth, rc.bottom};
+        if (tabRc.left >= rc.right) {
+            break;
+        }
+        tabRc.right = std::min(tabRc.right, rc.right);
+        DrawTabItem(dc, i, tabRc);
+    }
+}
+
+void App::DrawTabItem(HDC dc, int index, RECT rc) {
+    if (index < 0 || index >= static_cast<int>(documents_.size())) {
+        return;
+    }
+    const bool selected = index == activeIndex_;
+    HBRUSH bg = CreateSolidBrush(selected ? theme_.background : theme_.chrome);
+    FillRect(dc, &rc, bg);
+    DeleteObject(bg);
+
+    SelectObject(dc, uiFont_);
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, selected ? theme_.foreground : theme_.lineNumber);
+
+    RECT textRc = rc;
+    textRc.left += 14;
+    textRc.right -= 30;
+    DrawTextW(dc, DisplayTitle(index).c_str(), -1, &textRc, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+
+    RECT closeRc{rc.right - 24, rc.top + (rc.bottom - rc.top - kTabCloseSize) / 2, rc.right - 8, rc.top + (rc.bottom - rc.top + kTabCloseSize) / 2};
+    HPEN closePen = CreatePen(PS_SOLID, 2, selected ? theme_.foreground : theme_.lineNumber);
+    HGDIOBJ oldPen = SelectObject(dc, closePen);
+    MoveToEx(dc, closeRc.left + 5, closeRc.top + 5, nullptr);
+    LineTo(dc, closeRc.right - 5, closeRc.bottom - 5);
+    MoveToEx(dc, closeRc.right - 5, closeRc.top + 5, nullptr);
+    LineTo(dc, closeRc.left + 5, closeRc.bottom - 5);
+    SelectObject(dc, oldPen);
+    DeleteObject(closePen);
+}
+
+int App::HitTestTab(POINT pt) const {
+    POINT local = pt;
+    ScreenToClient(tabs_, &local);
+    if (local.y < 0 || local.y >= kTabHeight || local.x < 0) {
+        return -1;
+    }
+    const int index = local.x / kTabWidth;
+    return index >= 0 && index < static_cast<int>(documents_.size()) ? index : -1;
+}
+
+int App::HitTestTabClose(POINT pt) const {
+    POINT local = pt;
+    ScreenToClient(tabs_, &local);
+    for (int i = 0; i < static_cast<int>(documents_.size()); ++i) {
+        RECT rc{i * kTabWidth, 0, (i + 1) * kTabWidth, kTabHeight};
+        RECT closeRc{rc.right - 24, rc.top + (rc.bottom - rc.top - kTabCloseSize) / 2, rc.right - 8, rc.top + (rc.bottom - rc.top + kTabCloseSize) / 2};
+        if (PtInRect(&closeRc, local)) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+void App::CloseOtherDocuments(int index) {
+    for (int i = static_cast<int>(documents_.size()) - 1; i >= 0; --i) {
+        if (i != index && !CloseDocument(i)) {
+            return;
+        }
+        if (i < index) {
+            --index;
+        }
+    }
+    ActivateDocument(std::max(0, std::min(index, static_cast<int>(documents_.size()) - 1)));
+}
+
+void App::CloseRightDocuments(int index) {
+    for (int i = static_cast<int>(documents_.size()) - 1; i > index; --i) {
+        if (!CloseDocument(i)) {
+            return;
+        }
+    }
+    ActivateDocument(std::max(0, std::min(index, static_cast<int>(documents_.size()) - 1)));
+}
+
+void App::CloseAllDocuments() {
+    const bool wasClosing = closing_;
+    closing_ = true;
+    while (!documents_.empty()) {
+        if (!CloseDocument(static_cast<int>(documents_.size()) - 1)) {
+            closing_ = wasClosing;
+            return;
+        }
+    }
+    closing_ = wasClosing;
+    if (!closing_) {
+        NewDocument();
+    }
+}
+
+void App::ActivateNextDocument(int direction) {
+    if (documents_.empty()) {
+        return;
+    }
+    int next = activeIndex_ + direction;
+    if (next < 0) {
+        next = static_cast<int>(documents_.size()) - 1;
+    } else if (next >= static_cast<int>(documents_.size())) {
+        next = 0;
+    }
+    ActivateDocument(next);
+}
+
+void App::ApplyAllEditorThemes() {
+    for (Document& doc : documents_) {
+        ApplyEditorTheme(doc.edit);
+        ApplySyntax(doc, true);
+        InvalidateRect(doc.gutter, nullptr, TRUE);
+    }
+    InvalidateRect(hwnd_, nullptr, TRUE);
+    InvalidateRect(tabs_, nullptr, TRUE);
+    InvalidateRect(status_, nullptr, TRUE);
+}
+
+void App::SetWordWrap(bool enabled) {
+    wordWrap_ = enabled;
+    for (Document& doc : documents_) {
+        SendMessageW(doc.edit, EM_SETTARGETDEVICE, 0, wordWrap_ ? 0 : 1);
+        ShowScrollBar(doc.edit, SB_HORZ, !wordWrap_);
+        InvalidateRect(doc.edit, nullptr, TRUE);
+        InvalidateRect(doc.gutter, nullptr, TRUE);
+    }
+    CreateMenus();
+    UpdateStatus();
+    SaveSettings();
+}
+
+void App::ToggleTheme() {
+    darkTheme_ = !darkTheme_;
+    theme_ = MakeTheme(darkTheme_);
+    CreateMenus();
+    ApplyAllEditorThemes();
+    UpdateStatus();
+    SaveSettings();
+}
+
+void App::ShowLineEndingMenu(POINT screenPt) {
+    if (activeIndex_ < 0 || activeIndex_ >= static_cast<int>(documents_.size())) {
+        return;
+    }
+    HMENU menu = CreatePopupMenu();
+    AppendMenuW(menu, MF_STRING | (documents_[activeIndex_].lineEnding == LineEnding::Lf ? MF_CHECKED : MF_UNCHECKED), kLineEndingBase + 0, L"LF");
+    AppendMenuW(menu, MF_STRING | (documents_[activeIndex_].lineEnding == LineEnding::Crlf ? MF_CHECKED : MF_UNCHECKED), kLineEndingBase + 1, L"CRLF");
+    TrackPopupMenu(menu, TPM_RIGHTBUTTON, screenPt.x, screenPt.y, 0, hwnd_, nullptr);
+    DestroyMenu(menu);
+}
+
+void App::ConvertActiveLineEnding(LineEnding lineEnding) {
+    if (activeIndex_ < 0 || activeIndex_ >= static_cast<int>(documents_.size())) {
+        return;
+    }
+    Document& doc = documents_[activeIndex_];
+    if (doc.lineEnding == lineEnding) {
+        return;
+    }
+    CHARRANGE saved{};
+    SendMessageW(doc.edit, EM_EXGETSEL, 0, reinterpret_cast<LPARAM>(&saved));
+    SetText(doc.edit, NormalizeLineEndings(TextOf(doc.edit), lineEnding));
+    SendMessageW(doc.edit, EM_EXSETSEL, 0, reinterpret_cast<LPARAM>(&saved));
+    doc.lineEnding = lineEnding;
+    doc.modified = true;
+    UpdateTabTitle(activeIndex_);
+    UpdateStatus();
+    UpdateWindowTitle();
+    InvalidateRect(doc.edit, nullptr, TRUE);
+    InvalidateRect(doc.gutter, nullptr, TRUE);
+}
+
+void App::ShowEncodingMenu(POINT screenPt) {
+    if (activeIndex_ < 0 || activeIndex_ >= static_cast<int>(documents_.size())) {
+        return;
+    }
+    HMENU menu = CreatePopupMenu();
+    HMENU reopen = CreatePopupMenu();
+    HMENU convert = CreatePopupMenu();
+    const TextEncoding current = documents_[activeIndex_].encoding;
+    for (size_t i = 0; i < kTextEncodings.size(); ++i) {
+        const TextEncoding encoding = kTextEncodings[i];
+        const UINT reopenId = kEncodingReopenBase + static_cast<UINT>(i);
+        const UINT convertId = kEncodingConvertBase + static_cast<UINT>(i);
+        const UINT checked = encoding == current ? MF_CHECKED : MF_UNCHECKED;
+        AppendMenuW(reopen, MF_STRING | checked, reopenId, EncodingName(encoding).c_str());
+        AppendMenuW(convert, MF_STRING | checked, convertId, EncodingName(encoding).c_str());
+    }
+    AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(reopen), T(L"reopen_with_encoding").c_str());
+    AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(convert), T(L"convert_to_encoding").c_str());
+    TrackPopupMenu(menu, TPM_RIGHTBUTTON, screenPt.x, screenPt.y, 0, hwnd_, nullptr);
+    DestroyMenu(menu);
+}
+
+void App::ReopenActiveWithEncoding(TextEncoding encoding) {
+    if (activeIndex_ < 0 || activeIndex_ >= static_cast<int>(documents_.size())) {
+        return;
+    }
+    Document& doc = documents_[activeIndex_];
+    if (doc.path.empty()) {
+        MessageBoxW(hwnd_, T(L"encoding_need_file").c_str(), T(L"app").c_str(), MB_ICONINFORMATION);
+        return;
+    }
+    if (doc.modified) {
+        const int result = MessageBoxW(hwnd_, T(L"encoding_discard_changes").c_str(), T(L"app").c_str(), MB_OKCANCEL | MB_ICONQUESTION);
+        if (result != IDOK) {
+            return;
+        }
+    }
+    std::ifstream file(doc.path, std::ios::binary);
+    if (!file) {
+        MessageBoxW(hwnd_, T(L"error_open").c_str(), T(L"app").c_str(), MB_ICONERROR);
+        return;
+    }
+    std::ostringstream buffer;
+    buffer << file.rdbuf();
+    TextEncoding actual = encoding;
+    std::optional<std::wstring> decoded = DecodeFileBytes(buffer.str(), encoding, actual);
+    if (!decoded) {
+        MessageBoxW(hwnd_, T(L"error_encoding").c_str(), T(L"app").c_str(), MB_ICONERROR);
+        return;
+    }
+    SetText(doc.edit, *decoded);
+    doc.encoding = actual;
+    doc.modified = false;
+    ApplySyntax(doc, true);
+    UpdateTabTitle(activeIndex_);
+    UpdateStatus();
+    UpdateWindowTitle();
+}
+
+void App::ConvertActiveToEncoding(TextEncoding encoding) {
+    if (activeIndex_ < 0 || activeIndex_ >= static_cast<int>(documents_.size())) {
+        return;
+    }
+    const TextEncoding previous = documents_[activeIndex_].encoding;
+    documents_[activeIndex_].encoding = encoding;
+    const bool saved = documents_[activeIndex_].path.empty() ? SaveDocumentAs(activeIndex_) : SaveDocument(activeIndex_);
+    if (!saved) {
+        documents_[activeIndex_].encoding = previous;
+    }
+    UpdateStatus();
+}
+
+void App::PaintGutter(HWND gutter, HDC dc) {
+    RECT rc{};
+    GetClientRect(gutter, &rc);
+    HBRUSH bg = CreateSolidBrush(theme_.chrome);
+    FillRect(dc, &rc, bg);
+    DeleteObject(bg);
+    HPEN pen = CreatePen(PS_SOLID, 1, theme_.border);
+    HGDIOBJ oldPen = SelectObject(dc, pen);
+    MoveToEx(dc, rc.right - 1, 0, nullptr);
+    LineTo(dc, rc.right - 1, rc.bottom);
+    SelectObject(dc, oldPen);
+    DeleteObject(pen);
+
+    int docIndex = -1;
+    for (int i = 0; i < static_cast<int>(documents_.size()); ++i) {
+        if (documents_[i].gutter == gutter) {
+            docIndex = i;
+            break;
+        }
+    }
+    if (docIndex < 0) {
+        return;
+    }
+
+    HWND edit = documents_[docIndex].edit;
+    SelectObject(dc, editorFont_);
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, theme_.lineNumber);
+
+    const std::wstring text = TextOf(edit);
+    std::vector<long> logicalLineStarts;
+    logicalLineStarts.reserve(256);
+    logicalLineStarts.push_back(0);
+    long richTextPos = 0;
+    for (size_t i = 0; i < text.size(); ++i) {
+        if (text[i] == L'\r') {
+            if (i + 1 < text.size() && text[i + 1] == L'\n') {
+                ++i;
+            }
+            logicalLineStarts.push_back(richTextPos + 1);
+            ++richTextPos;
+        } else if (text[i] == L'\n') {
+            logicalLineStarts.push_back(richTextPos + 1);
+            ++richTextPos;
+        } else {
+            ++richTextPos;
+        }
+    }
+
+    TEXTMETRICW tm{};
+    GetTextMetricsW(dc, &tm);
+    const int lineHeight = std::max<LONG>(1, tm.tmHeight + tm.tmExternalLeading);
+
+    POINT topPoint{2, 0};
+    const LRESULT firstChar = SendMessageW(edit, EM_CHARFROMPOS, 0, reinterpret_cast<LPARAM>(&topPoint));
+    auto firstIt = std::upper_bound(logicalLineStarts.begin(), logicalLineStarts.end(), static_cast<long>(std::max<LRESULT>(0, firstChar)));
+    int firstLine = static_cast<int>(firstIt == logicalLineStarts.begin() ? 0 : std::distance(logicalLineStarts.begin(), firstIt) - 1);
+    firstLine = std::max(0, firstLine - 1);
+
+    for (int logicalLine = firstLine; logicalLine < static_cast<int>(logicalLineStarts.size()); ++logicalLine) {
+        const long start = logicalLineStarts[static_cast<size_t>(logicalLine)];
+        POINTL pos{};
+        SendMessageW(edit, EM_POSFROMCHAR, reinterpret_cast<WPARAM>(&pos), start);
+        if (pos.y > rc.bottom) {
+            break;
+        }
+        if (pos.y + lineHeight < 0) {
+            continue;
+        }
+
+        std::wstring number = std::to_wstring(logicalLine + 1);
+        SIZE numberSize{};
+        GetTextExtentPoint32W(dc, number.c_str(), static_cast<int>(number.size()), &numberSize);
+        TextOutW(dc, std::max<LONG>(0, rc.right - 8 - numberSize.cx), pos.y, number.c_str(), static_cast<int>(number.size()));
+    }
+}
+
+void App::InvalidateActiveGutter() {
+    if (activeIndex_ >= 0 && activeIndex_ < static_cast<int>(documents_.size())) {
+        InvalidateRect(documents_[activeIndex_].gutter, nullptr, TRUE);
+    }
+}
+
+void App::InsertAutoIndent(HWND edit) {
+    CHARRANGE sel{};
+    SendMessageW(edit, EM_EXGETSEL, 0, reinterpret_cast<LPARAM>(&sel));
+    std::wstring text = TextOf(edit);
+    long lineStart = std::min<long>(sel.cpMin, static_cast<long>(text.size()));
+    while (lineStart > 0) {
+        const wchar_t previous = text[static_cast<size_t>(lineStart - 1)];
+        if (previous == L'\r' || previous == L'\n') {
+            break;
+        }
+        --lineStart;
+    }
+
+    std::wstring indent = L"\r";
+    for (long i = lineStart; i < sel.cpMin && i < static_cast<long>(text.size()); ++i) {
+        if (text[static_cast<size_t>(i)] == L' ' || text[static_cast<size_t>(i)] == L'\t') {
+            indent.push_back(text[static_cast<size_t>(i)]);
+        } else {
+            break;
+        }
+    }
+    if (sel.cpMin > 0 && sel.cpMin <= static_cast<long>(text.size()) && text[static_cast<size_t>(sel.cpMin - 1)] == L'{') {
+        indent += L"    ";
+    }
+    SendMessageW(edit, EM_REPLACESEL, TRUE, reinterpret_cast<LPARAM>(indent.c_str()));
+}
+
+void App::ApplySyntax(Document& doc, bool force) {
     if (applyingStyle_) {
+        return;
+    }
+    const int textLength = GetWindowTextLengthW(doc.edit);
+    doc.syntaxLimited = textLength > kMaxHighlightedChars;
+    if (doc.syntaxLimited && !force) {
         return;
     }
     applyingStyle_ = true;
@@ -921,9 +2004,10 @@ void App::ApplySyntax(Document& doc) {
     base.dwEffects = 0;
     base.crTextColor = theme_.foreground;
     base.crBackColor = theme_.background;
-    base.yHeight = 210;
+    base.yHeight = kEditorFontTwips;
     wcscpy_s(base.szFaceName, L"Cascadia Mono");
     SendMessageW(doc.edit, EM_SETCHARFORMAT, SCF_SELECTION, reinterpret_cast<LPARAM>(&base));
+    ApplyEditorParagraphFormat(doc.edit);
 
     for (const TextSpan& span : spans) {
         CHARRANGE range{span.start, span.end};
@@ -939,7 +2023,23 @@ void App::ApplySyntax(Document& doc) {
     SendMessageW(doc.edit, EM_SETEVENTMASK, 0, oldMask);
     SendMessageW(doc.edit, WM_SETREDRAW, TRUE, 0);
     InvalidateRect(doc.edit, nullptr, TRUE);
+    InvalidateRect(doc.gutter, nullptr, TRUE);
     applyingStyle_ = false;
+    doc.pendingSyntax = false;
+}
+
+void App::ScheduleSyntax(Document& doc) {
+    doc.pendingSyntax = true;
+    SetTimer(hwnd_, kSyntaxTimer, 180, nullptr);
+}
+
+void App::ApplyPendingSyntax() {
+    KillTimer(hwnd_, kSyntaxTimer);
+    for (Document& doc : documents_) {
+        if (doc.pendingSyntax) {
+            ApplySyntax(doc);
+        }
+    }
 }
 
 void App::MarkModified(HWND edit) {
@@ -952,8 +2052,10 @@ void App::MarkModified(HWND edit) {
                 documents_[i].modified = true;
                 UpdateTabTitle(i);
             }
-            ApplySyntax(documents_[i]);
+            ScheduleSyntax(documents_[i]);
             UpdateStatus();
+            UpdateWindowTitle();
+            InvalidateRect(documents_[i].gutter, nullptr, TRUE);
             return;
         }
     }
@@ -1069,6 +2171,9 @@ std::wstring App::TextOf(HWND edit) const {
 void App::SetText(HWND edit, const std::wstring& text) {
     applyingStyle_ = true;
     SetWindowTextW(edit, text.c_str());
+    SendMessageW(edit, EM_SETSEL, 0, -1);
+    ApplyEditorParagraphFormat(edit);
+    SendMessageW(edit, EM_SETSEL, 0, 0);
     SendMessageW(edit, EM_EMPTYUNDOBUFFER, 0, 0);
     applyingStyle_ = false;
 }
@@ -1098,6 +2203,12 @@ LRESULT App::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
         case 'W':
             SendMessageW(hwnd_, WM_COMMAND, ID_FILE_CLOSE, 0);
             return 0;
+        case VK_PRIOR:
+            SendMessageW(hwnd_, WM_COMMAND, ID_TAB_PREV, 0);
+            return 0;
+        case VK_NEXT:
+            SendMessageW(hwnd_, WM_COMMAND, ID_TAB_NEXT, 0);
+            return 0;
         case 'F':
             SendMessageW(hwnd_, WM_COMMAND, ID_EDIT_FIND, 0);
             return 0;
@@ -1118,20 +2229,43 @@ LRESULT App::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
     case WM_SIZE:
         Layout();
         return 0;
+    case WM_TIMER:
+        if (wp == kSyntaxTimer) {
+            ApplyPendingSyntax();
+            return 0;
+        }
+        break;
+    case WM_DROPFILES:
+        OpenDroppedFiles(reinterpret_cast<HDROP>(wp));
+        return 0;
+    case WM_CONTEXTMENU:
+        if (reinterpret_cast<HWND>(wp) == tabs_) {
+            POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+            HMENU menu = CreatePopupMenu();
+            AppendMenuW(menu, MF_STRING, ID_FILE_CLOSE, T(L"close_plain").c_str());
+            AppendMenuW(menu, MF_STRING, ID_FILE_CLOSE_OTHER, T(L"close_other").c_str());
+            AppendMenuW(menu, MF_STRING, ID_FILE_CLOSE_RIGHT, T(L"close_right").c_str());
+            AppendMenuW(menu, MF_STRING, ID_FILE_CLOSE_ALL, T(L"close_all").c_str());
+            TrackPopupMenu(menu, TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd_, nullptr);
+            DestroyMenu(menu);
+            return 0;
+        }
+        break;
     case WM_CTLCOLOREDIT:
     case WM_CTLCOLORSTATIC: {
         HDC dc = reinterpret_cast<HDC>(wp);
         SetTextColor(dc, theme_.foreground);
-        SetBkColor(dc, theme_.background);
-        static HBRUSH brush = CreateSolidBrush(RGB(40, 44, 52));
-        return reinterpret_cast<LRESULT>(brush);
-    }
-    case WM_NOTIFY: {
-        auto* hdr = reinterpret_cast<NMHDR*>(lp);
-        if (hdr->hwndFrom == tabs_ && hdr->code == TCN_SELCHANGE) {
-            ActivateDocument(TabCtrl_GetCurSel(tabs_));
+        SetBkColor(dc, theme_.chrome);
+        static COLORREF brushColor = RGB(255, 0, 255);
+        static HBRUSH brush = nullptr;
+        if (!brush || brushColor != theme_.chrome) {
+            if (brush) {
+                DeleteObject(brush);
+            }
+            brushColor = theme_.chrome;
+            brush = CreateSolidBrush(theme_.chrome);
         }
-        return 0;
+        return reinterpret_cast<LRESULT>(brush);
     }
     case WM_COMMAND: {
         if (HIWORD(wp) == EN_CHANGE) {
@@ -1143,6 +2277,31 @@ LRESULT App::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         HWND edit = activeIndex_ >= 0 ? documents_[activeIndex_].edit : nullptr;
+        if (LOWORD(wp) >= kRecentBase && LOWORD(wp) < kRecentBase + kMaxRecentFiles) {
+            const int index = static_cast<int>(LOWORD(wp) - kRecentBase);
+            if (index >= 0 && index < static_cast<int>(recentFiles_.size())) {
+                if (!OpenDocument(recentFiles_[index])) {
+                    recentFiles_.erase(recentFiles_.begin() + index);
+                    CreateMenus();
+                    SaveSettings();
+                }
+            }
+            return 0;
+        }
+        if (LOWORD(wp) >= kEncodingReopenBase && LOWORD(wp) < kEncodingReopenBase + kTextEncodings.size()) {
+            const size_t index = static_cast<size_t>(LOWORD(wp) - kEncodingReopenBase);
+            ReopenActiveWithEncoding(kTextEncodings[index]);
+            return 0;
+        }
+        if (LOWORD(wp) >= kEncodingConvertBase && LOWORD(wp) < kEncodingConvertBase + kTextEncodings.size()) {
+            const size_t index = static_cast<size_t>(LOWORD(wp) - kEncodingConvertBase);
+            ConvertActiveToEncoding(kTextEncodings[index]);
+            return 0;
+        }
+        if (LOWORD(wp) >= kLineEndingBase && LOWORD(wp) < kLineEndingBase + 2) {
+            ConvertActiveLineEnding(LOWORD(wp) == kLineEndingBase ? LineEnding::Lf : LineEnding::Crlf);
+            return 0;
+        }
         switch (LOWORD(wp)) {
         case ID_FILE_NEW:
             NewDocument();
@@ -1158,6 +2317,15 @@ LRESULT App::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         case ID_FILE_CLOSE:
             CloseDocument(activeIndex_);
+            return 0;
+        case ID_FILE_CLOSE_OTHER:
+            CloseOtherDocuments(activeIndex_);
+            return 0;
+        case ID_FILE_CLOSE_RIGHT:
+            CloseRightDocuments(activeIndex_);
+            return 0;
+        case ID_FILE_CLOSE_ALL:
+            CloseAllDocuments();
             return 0;
         case ID_FILE_EXIT:
             PostMessageW(hwnd_, WM_CLOSE, 0, 0);
@@ -1186,19 +2354,31 @@ LRESULT App::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
         case ID_EDIT_REPLACE:
             ShowFindDialog(true);
             return 0;
+        case ID_VIEW_WORD_WRAP:
+            SetWordWrap(!wordWrap_);
+            return 0;
+        case ID_VIEW_TOGGLE_THEME:
+            ToggleTheme();
+            return 0;
+        case ID_TAB_PREV:
+            ActivateNextDocument(-1);
+            return 0;
+        case ID_TAB_NEXT:
+            ActivateNextDocument(1);
+            return 0;
         case ID_VIEW_TOGGLE_LANGUAGE:
         {
-            const UiLanguage oldLanguage = uiLanguage_;
             uiLanguage_ = uiLanguage_ == UiLanguage::Zh ? UiLanguage::En : UiLanguage::Zh;
             CreateMenus();
             for (int i = 0; i < static_cast<int>(documents_.size()); ++i) {
-                if (documents_[i].path.empty() && documents_[i].title == (oldLanguage == UiLanguage::Zh ? L"未命名" : L"Untitled")) {
+                if (documents_[i].path.empty() && (documents_[i].title == L"Untitled" || documents_[i].title == L"未命名" || documents_[i].title == T(L"untitled"))) {
                     documents_[i].title = T(L"untitled");
                     UpdateTabTitle(i);
                 }
             }
             UpdateStatus();
             DrawMenuBar(hwnd_);
+            SaveSettings();
             return 0;
         }
         default:
@@ -1214,6 +2394,7 @@ LRESULT App::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
                 return 0;
             }
         }
+        SaveSettings();
         DestroyWindow(hwnd_);
         return 0;
     case WM_DESTROY:
