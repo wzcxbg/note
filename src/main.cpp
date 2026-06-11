@@ -1485,6 +1485,12 @@ void App::UpdateStatus() {
     const LRESULT line = SendMessageW(documents_[activeIndex_].edit, EM_EXLINEFROMCHAR, 0, range.cpMin);
     const LRESULT lineStart = SendMessageW(documents_[activeIndex_].edit, EM_LINEINDEX, static_cast<WPARAM>(line), 0);
     std::wstring status = L"  " + LanguageName(documents_[activeIndex_].language) + L"  |  " + T(L"ln") + L" " + std::to_wstring(line + 1) + L", " + T(L"col") + L" " + std::to_wstring(range.cpMin - lineStart + 1);
+    const long selectedChars = std::max<LONG>(0, range.cpMax - range.cpMin);
+    if (selectedChars > 0) {
+        const std::wstring selectedLabel = uiLanguage_ == UiLanguage::Zh ? L"选中" : L"Selected";
+        const std::wstring charsLabel = uiLanguage_ == UiLanguage::Zh ? L"字符" : L"chars";
+        status += L"  |  " + selectedLabel + L" " + std::to_wstring(selectedChars) + L" " + charsLabel;
+    }
     const std::wstring wrapPrefix = status + L"  |  ";
     const std::wstring wrapText = wordWrap_ ? T(L"wrap") : T(L"no_wrap");
     status = wrapPrefix + wrapText;
@@ -2270,6 +2276,16 @@ LRESULT App::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
             brush = CreateSolidBrush(theme_.chrome);
         }
         return reinterpret_cast<LRESULT>(brush);
+    }
+    case WM_NOTIFY: {
+        const NMHDR* header = reinterpret_cast<const NMHDR*>(lp);
+        if (header && header->code == EN_SELCHANGE && activeIndex_ >= 0 &&
+            activeIndex_ < static_cast<int>(documents_.size()) &&
+            header->hwndFrom == documents_[activeIndex_].edit) {
+            UpdateStatus();
+            return 0;
+        }
+        break;
     }
     case WM_COMMAND: {
         if (HIWORD(wp) == EN_CHANGE) {
