@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.25)
 
-project(NoteEditor LANGUAGES CXX)
+project(NoteEditor LANGUAGES CXX RC)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -12,6 +12,7 @@ endif()
 
 add_executable(Note WIN32
     src/main.cpp
+    src/app.rc
 )
 
 target_compile_definitions(Note PRIVATE

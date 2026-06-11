@@ -5,6 +5,8 @@
 #include <shellapi.h>
 #include <windowsx.h>
 
+#include "resource.h"
+
 #include <algorithm>
 #include <array>
 #include <cctype>
@@ -1241,7 +1243,10 @@ void App::CreateMainWindow(int show) {
     wc.lpfnWndProc = App::WndProc;
     wc.lpszClassName = L"NoteEditorWindow";
     wc.hCursor = LoadCursorW(nullptr, IDC_IBEAM);
-    wc.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
+    wc.hIcon = LoadIconW(instance_, MAKEINTRESOURCEW(IDI_APP_ICON));
+    if (!wc.hIcon) {
+        wc.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
+    }
     wc.hbrBackground = CreateSolidBrush(theme_.background);
     if (!RegisterClassW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
         FatalWin32(L"RegisterClassW");
@@ -1263,6 +1268,14 @@ void App::CreateMainWindow(int show) {
         FatalWin32(L"CreateWindowExW(main window)");
         PostQuitMessage(1);
         return;
+    }
+    HICON smallIcon = reinterpret_cast<HICON>(LoadImageW(instance_, MAKEINTRESOURCEW(IDI_APP_ICON), IMAGE_ICON,
+        GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR));
+    if (wc.hIcon) {
+        SendMessageW(hwnd_, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(wc.hIcon));
+    }
+    if (smallIcon) {
+        SendMessageW(hwnd_, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(smallIcon));
     }
     CreateMenus();
     CreateControls();
