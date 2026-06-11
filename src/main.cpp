@@ -379,6 +379,38 @@ std::string ToUtf8(std::wstring_view value) {
     return result;
 }
 
+void EnableNativeDarkControlMode() {
+    HMODULE uxTheme = LoadLibraryW(L"uxtheme.dll");
+    if (!uxTheme) {
+        return;
+    }
+    using SetPreferredAppModeFn = int(WINAPI*)(int);
+    using FlushMenuThemesFn = void(WINAPI*)();
+    auto setPreferredAppMode = reinterpret_cast<SetPreferredAppModeFn>(
+        GetProcAddress(uxTheme, MAKEINTRESOURCEA(135)));
+    auto flushMenuThemes = reinterpret_cast<FlushMenuThemesFn>(
+        GetProcAddress(uxTheme, MAKEINTRESOURCEA(136)));
+    if (setPreferredAppMode) {
+        setPreferredAppMode(1);
+    }
+    if (flushMenuThemes) {
+        flushMenuThemes();
+    }
+}
+
+void ApplyNativeControlTheme(HWND hwnd, bool dark) {
+    HMODULE uxTheme = LoadLibraryW(L"uxtheme.dll");
+    if (!uxTheme) {
+        return;
+    }
+    using SetWindowThemeFn = HRESULT(WINAPI*)(HWND, LPCWSTR, LPCWSTR);
+    auto setWindowTheme = reinterpret_cast<SetWindowThemeFn>(
+        GetProcAddress(uxTheme, "SetWindowTheme"));
+    if (setWindowTheme) {
+        setWindowTheme(hwnd, dark ? L"DarkMode_Explorer" : L"Explorer", nullptr);
+    }
+}
+
 std::wstring BaseName(const std::wstring& path) {
     const size_t slash = path.find_last_of(L"\\/");
     return slash == std::wstring::npos ? path : path.substr(slash + 1);
@@ -1020,6 +1052,7 @@ int App::Run(HINSTANCE instance, int show) {
     instance_ = instance;
     g_app = this;
     LoadLibraryW(L"Msftedit.dll");
+    EnableNativeDarkControlMode();
     INITCOMMONCONTROLSEX icc{sizeof(icc), ICC_TAB_CLASSES | ICC_STANDARD_CLASSES};
     InitCommonControlsEx(&icc);
     findMsg_ = RegisterWindowMessageW(FINDMSGSTRINGW);
@@ -1371,6 +1404,7 @@ HWND App::CreateEditor() {
         FatalWin32(L"CreateWindowExW(editor)");
         return nullptr;
     }
+    ApplyNativeControlTheme(edit, darkTheme_);
     SendMessageW(edit, WM_SETFONT, reinterpret_cast<WPARAM>(editorFont_), TRUE);
     SendMessageW(edit, EM_SETBKGNDCOLOR, 0, theme_.background);
     SendMessageW(edit, EM_SETEVENTMASK, 0, ENM_CHANGE | ENM_SELCHANGE);
@@ -1395,6 +1429,7 @@ HWND App::CreateGutter() {
 }
 
 void App::ApplyEditorTheme(HWND edit) {
+    ApplyNativeControlTheme(edit, darkTheme_);
     CHARRANGE saved{};
     SendMessageW(edit, EM_EXGETSEL, 0, reinterpret_cast<LPARAM>(&saved));
     SendMessageW(edit, WM_SETREDRAW, FALSE, 0);
