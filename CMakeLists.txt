@@ -37,3 +37,29 @@ target_link_libraries(Note PRIVATE
     shell32
     ole32
 )
+
+find_program(ISCC_EXECUTABLE
+    NAMES ISCC.exe iscc.exe
+    HINTS
+        "$ENV{LOCALAPPDATA}/Programs/Inno Setup 6"
+        "C:/Program Files (x86)/Inno Setup 6"
+        "C:/Program Files/Inno Setup 6"
+)
+
+if(ISCC_EXECUTABLE)
+    add_custom_target(installer
+        COMMAND "${ISCC_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/installer/Note.iss"
+        DEPENDS Note
+        WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+        COMMENT "Building Note installer with Inno Setup"
+        VERBATIM
+    )
+else()
+    message(WARNING "Inno Setup Compiler (ISCC.exe) was not found. Install Inno Setup 6 or add ISCC.exe to PATH to enable the 'installer' target.")
+    add_custom_target(installer
+        COMMAND "${CMAKE_COMMAND}" -E echo "Inno Setup Compiler (ISCC.exe) was not found. Install Inno Setup 6 or add ISCC.exe to PATH."
+        COMMAND "${CMAKE_COMMAND}" -E false
+        COMMENT "Inno Setup Compiler not found"
+        VERBATIM
+    )
+endif()

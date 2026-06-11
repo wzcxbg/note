@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>HTML Highlight Demo</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      font-family: "Segoe UI", sans-serif;
+    }
+
+    body {
+      margin: 2rem;
+      background: #1f2329;
+      color: #d7dae0;
+    }
+
+    .badge[data-state="active"] {
+      color: #98c379;
+      border: 1px solid currentColor;
+    }
+  </style>
+</head>
+<body>
+  <main id="app">
+    <h1>HTML Highlight Demo</h1>
+    <p class="badge" data-state="active">Attributes, tags, CSS, and script.</p>
+  </main>
+
+  <script>
+    const app = document.querySelector("#app");
+    const items = ["Java", "Kotlin", "C", "C++", "JSON"];
+
+    for (const item of items) {
+      const node = document.createElement("button");
+      node.textContent = `Open ${item}`;
+      node.addEventListener("click", () => console.log(item));
+      app.appendChild(node);
+    }
+  </script>
+</body>
+</html>

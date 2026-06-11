@@ -1,0 +1,26 @@
+{
+  "name": "note-highlight-demo",
+  "version": "1.1.0",
+  "enabled": true,
+  "languages": [
+    "Java",
+    "Kotlin",
+    "C",
+    "C++",
+    "HTML",
+    "JSON"
+  ],
+  "editor": {
+    "theme": "Atom One Dark",
+    "wordWrap": true,
+    "tabSize": 4,
+    "font": {
+      "family": "Cascadia Mono",
+      "fallback": "Consolas"
+    }
+  },
+  "limits": {
+    "highlightChars": 350000,
+    "largeFileMode": null
+  }
+}
