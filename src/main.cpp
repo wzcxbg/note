@@ -500,6 +500,37 @@ void AddSpan(std::vector<TextSpan>& spans, size_t start, size_t end, COLORREF co
     }
 }
 
+std::vector<long> BuildRichEditPositionMap(std::wstring_view text) {
+    std::vector<long> positions(text.size() + 1, 0);
+    long richPos = 0;
+    size_t i = 0;
+    while (i < text.size()) {
+        positions[i] = richPos;
+        if (text[i] == L'\r' && i + 1 < text.size() && text[i + 1] == L'\n') {
+            positions[i + 1] = richPos;
+            ++richPos;
+            i += 2;
+        } else {
+            ++richPos;
+            ++i;
+        }
+    }
+    positions[text.size()] = richPos;
+    return positions;
+}
+
+void AddOffsetSpans(std::vector<TextSpan>& target, const std::vector<TextSpan>& source, size_t offset) {
+    for (const TextSpan& span : source) {
+        target.push_back({
+            static_cast<long>(span.start + static_cast<long>(offset)),
+            static_cast<long>(span.end + static_cast<long>(offset)),
+            span.color,
+            span.bold,
+            span.italic,
+        });
+    }
+}
+
 std::unordered_set<std::wstring> CLikeKeywords(Language language) {
     std::unordered_set<std::wstring> words = {
         L"auto", L"break", L"case", L"catch", L"class", L"const", L"constexpr", L"continue", L"default", L"delete",
@@ -530,6 +561,27 @@ std::vector<TextSpan> HighlightCLike(std::wstring_view text, Language language, 
     std::vector<TextSpan> spans;
     size_t i = 0;
     while (i < text.size()) {
+        if (text[i] == L'#') {
+            size_t lineStart = i;
+            while (lineStart > 0 && text[lineStart - 1] != L'\n' && text[lineStart - 1] != L'\r') {
+                --lineStart;
+            }
+            bool onlyWhitespace = true;
+            for (size_t j = lineStart; j < i; ++j) {
+                if (text[j] != L' ' && text[j] != L'\t') {
+                    onlyWhitespace = false;
+                    break;
+                }
+            }
+            if (onlyWhitespace) {
+                const size_t start = i;
+                while (i < text.size() && text[i] != L'\n') {
+                    ++i;
+                }
+                AddSpan(spans, start, i, theme.keyword, true);
+                continue;
+            }
+        }
         if (text[i] == L'/' && i + 1 < text.size() && text[i + 1] == L'/') {
             const size_t start = i;
             i += 2;
@@ -646,6 +698,76 @@ std::vector<TextSpan> HighlightJson(std::wstring_view text, const Theme& theme) 
     return spans;
 }
 
+std::vector<TextSpan> HighlightCss(std::wstring_view text, const Theme& theme) {
+    std::vector<TextSpan> spans;
+    size_t i = 0;
+    while (i < text.size()) {
+        if (text[i] == L'/' && i + 1 < text.size() && text[i + 1] == L'*') {
+            const size_t start = i;
+            i += 2;
+            while (i + 1 < text.size() && !(text[i] == L'*' && text[i + 1] == L'/')) {
+                ++i;
+            }
+            i = std::min(text.size(), i + 2);
+            AddSpan(spans, start, i, theme.comment, false, true);
+            continue;
+        }
+        if (text[i] == L'"' || text[i] == L'\'') {
+            const wchar_t quote = text[i];
+            const size_t start = i++;
+            bool escaped = false;
+            while (i < text.size()) {
+                const wchar_t ch = text[i++];
+                if (escaped) {
+                    escaped = false;
+                } else if (ch == L'\\') {
+                    escaped = true;
+                } else if (ch == quote) {
+                    break;
+                }
+            }
+            AddSpan(spans, start, i, theme.string);
+            continue;
+        }
+        if (text[i] == L'#' || text[i] == L'.') {
+            const size_t start = i++;
+            while (i < text.size() && (IsIdent(text[i]) || text[i] == L'-')) {
+                ++i;
+            }
+            AddSpan(spans, start, i, text[start] == L'#' ? theme.number : theme.tag, true);
+            continue;
+        }
+        if (IsIdentStart(text[i]) || text[i] == L'-') {
+            const size_t start = i++;
+            while (i < text.size() && (IsIdent(text[i]) || text[i] == L'-')) {
+                ++i;
+            }
+            size_t probe = i;
+            while (probe < text.size() && std::iswspace(text[probe])) {
+                ++probe;
+            }
+            AddSpan(spans, start, i, probe < text.size() && text[probe] == L':' ? theme.type : theme.keyword, probe >= text.size() || text[probe] != L':');
+            continue;
+        }
+        if (IsDigit(text[i])) {
+            const size_t start = i++;
+            while (i < text.size() && (IsDigit(text[i]) || text[i] == L'.' || text[i] == L'%')) {
+                ++i;
+            }
+            while (i < text.size() && IsIdent(text[i])) {
+                ++i;
+            }
+            AddSpan(spans, start, i, theme.number);
+            continue;
+        }
+        if (IsOperator(text[i])) {
+            AddSpan(spans, i, i + 1, theme.operatorColor);
+        }
+        ++i;
+    }
+    return spans;
+}
+
 std::vector<TextSpan> HighlightHtml(std::wstring_view text, const Theme& theme) {
     std::vector<TextSpan> spans;
     size_t i = 0;
@@ -698,6 +820,35 @@ std::vector<TextSpan> HighlightHtml(std::wstring_view text, const Theme& theme) 
             continue;
         }
         ++i;
+    }
+    const std::wstring lowerText = Lower(std::wstring(text));
+    size_t search = 0;
+    while ((search = lowerText.find(L"<style", search)) != std::wstring::npos) {
+        const size_t openEnd = lowerText.find(L'>', search);
+        if (openEnd == std::wstring::npos) {
+            break;
+        }
+        const size_t bodyStart = openEnd + 1;
+        const size_t closeStart = lowerText.find(L"</style", bodyStart);
+        if (closeStart == std::wstring::npos) {
+            break;
+        }
+        AddOffsetSpans(spans, HighlightCss(text.substr(bodyStart, closeStart - bodyStart), theme), bodyStart);
+        search = closeStart + 8;
+    }
+    search = 0;
+    while ((search = lowerText.find(L"<script", search)) != std::wstring::npos) {
+        const size_t openEnd = lowerText.find(L'>', search);
+        if (openEnd == std::wstring::npos) {
+            break;
+        }
+        const size_t bodyStart = openEnd + 1;
+        const size_t closeStart = lowerText.find(L"</script", bodyStart);
+        if (closeStart == std::wstring::npos) {
+            break;
+        }
+        AddOffsetSpans(spans, HighlightCLike(text.substr(bodyStart, closeStart - bodyStart), Language::Java, theme), bodyStart);
+        search = closeStart + 9;
     }
     return spans;
 }
@@ -2019,8 +2170,20 @@ void App::ApplySyntax(Document& doc, bool force) {
     SendMessageW(doc.edit, EM_SETCHARFORMAT, SCF_SELECTION, reinterpret_cast<LPARAM>(&base));
     ApplyEditorParagraphFormat(doc.edit);
 
+    const std::vector<long> richPositions = BuildRichEditPositionMap(text);
     for (const TextSpan& span : spans) {
-        CHARRANGE range{span.start, span.end};
+        if (span.start < 0 || span.end <= span.start ||
+            static_cast<size_t>(span.end) >= richPositions.size() ||
+            static_cast<size_t>(span.start) >= richPositions.size()) {
+            continue;
+        }
+        CHARRANGE range{
+            richPositions[static_cast<size_t>(span.start)],
+            richPositions[static_cast<size_t>(span.end)]
+        };
+        if (range.cpMax <= range.cpMin) {
+            continue;
+        }
         SendMessageW(doc.edit, EM_EXSETSEL, 0, reinterpret_cast<LPARAM>(&range));
         CHARFORMAT2W fmt{};
         fmt.cbSize = sizeof(fmt);
@@ -2173,8 +2336,9 @@ void App::HandleFindReplace(LPARAM lp) {
 
 std::wstring App::TextOf(HWND edit) const {
     const int length = GetWindowTextLengthW(edit);
-    std::wstring text(static_cast<size_t>(length), L'\0');
-    GetWindowTextW(edit, text.data(), length + 1);
+    std::wstring text(static_cast<size_t>(length) + 1, L'\0');
+    GetWindowTextW(edit, text.data(), static_cast<int>(text.size()));
+    text.resize(static_cast<size_t>(length));
     return text;
 }
 
